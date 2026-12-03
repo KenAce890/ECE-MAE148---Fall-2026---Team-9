@@ -1,0 +1,248 @@
+diff --git a/donkeycar/parts/actuator.py b/donkeycar/parts/actuator.py
+index 848feebc..75d090ba 100644
+--- a/donkeycar/parts/actuator.py
++++ b/donkeycar/parts/actuator.py
+@@ -222,15 +222,48 @@ class VESC:
+         self.steering_offset = steering_offset
+         self.percent = percent
+         
+-        try:
+-            self.v = pyvesc.VESC(serial_port, has_sensor, start_heartbeat, baudrate, timeout)
+-        except Exception as err:
+-            print("\n\n\n\n", err)
+-            print("\n\nto fix permission denied errors, try running the following command:")
+-            print("sudo chmod a+rw {}".format(serial_port), "\n\n\n\n")
+-            time.sleep(1)
+-            raise
+-        
++        # pyvesc decodes a reply as soon as a few bytes arrive, so a reply split
++        # across USB reads fails with "invalid literal for int() with base 10:
++        # 'None'" when it checks the firmware version. Keep reading until a
++        # whole packet decodes. Start the heartbeat only once connected so a
++        # failed attempt doesn't leave a thread running that blocks exit.
++        from pyvesc.protocol.interface import decode
++
++        class _VESC(pyvesc.VESC):
++            def write(self, data, num_read_bytes=None):
++                self.serial_port.write(data)
++                if num_read_bytes is None:
++                    return None
++                buf = b''
++                deadline = time.time() + 0.5
++                while time.time() < deadline:
++                    buf += self.serial_port.read(self.serial_port.in_waiting or 1)
++                    response, consumed = decode(buf)
++                    if response is not None:
++                        return response
++                return None
++
++        retries = 5
++        for attempt in range(1, retries + 1):
++            try:
++                self.v = _VESC(serial_port, has_sensor, False, baudrate, timeout)
++                break
++            except ValueError:
++                print("VESC did not answer cleanly (attempt {}/{}), retrying..."
++                      .format(attempt, retries))
++                time.sleep(0.5)
++            except Exception as err:
++                print("\n\n\n\n", err)
++                print("\n\nto fix permission denied errors, try running the following command:")
++                print("sudo chmod a+rw {}".format(serial_port), "\n\n\n\n")
++                time.sleep(1)
++                raise
++        else:
++            raise RuntimeError("Could not connect to VESC on {}. Is the battery on "
++                               "and USB plugged in?".format(serial_port))
++        if start_heartbeat:
++            self.v.start_heartbeat()
++
+     def run(self, angle, throttle):
+         self.v.set_servo((angle * self.steering_scale) + self.steering_offset)
+         self.v.set_duty_cycle(throttle*self.percent)
+diff --git a/donkeycar/parts/oak_d.py b/donkeycar/parts/oak_d.py
+index 862eeb2d..c169e402 100644
+--- a/donkeycar/parts/oak_d.py
++++ b/donkeycar/parts/oak_d.py
+@@ -2,6 +2,7 @@
+ Author: Brian Henry & Manav Gagvani
+ File: oak_d.py
+ Date: February 13 2022, revised July 10, 2025
++    Picks sensor resolutions per camera model (OAK-D Lite, OAK-D, OAK-D Pro W)
+ Notes:
+     Based on realsense435i.py by Ed Murphy: https://github.com/autorope/donkeycar/blob/454be3068ea5dfbac226c3be4d84b0a61d1cec84/donkeycar/parts/realsense435i.py
+     Based on https://github.com/luxonis/depthai-tutorials/blob/d571473911f876b0d4ac52b7ffdc0fb2beae1641/1-hello-world/hello_world.py
+@@ -30,6 +31,26 @@ from typing import List
+ WIDTH = 640
+ HEIGHT = 480
+ 
++# Sensor resolution to use for each sensor, by the name the camera reports.
++# Each model has different sensors and they don't share resolutions, so the
++# pipeline is built for whichever camera is plugged in.
++#   OAK-D Lite:      IMX214 color, OV7251 mono
++#   OAK-D / D Pro:   IMX378 color, OV9282 mono
++#   OAK-D Pro W:     OV9782 color (global shutter, wide), OV9282 mono
++# All color entries are the sensor's full frame, so 'isp' keeps the full FOV.
++COLOR_RESOLUTIONS = {
++    "IMX214": depthai.ColorCameraProperties.SensorResolution.THE_13_MP,  # 4208x3120
++    "IMX378": depthai.ColorCameraProperties.SensorResolution.THE_12_MP,  # 4056x3040
++    "OV9782": depthai.ColorCameraProperties.SensorResolution.THE_800_P,  # 1280x800
++}
++MONO_RESOLUTIONS = {
++    "OV7251": depthai.MonoCameraProperties.SensorResolution.THE_480_P,  # 640x480
++    "OV9282": depthai.MonoCameraProperties.SensorResolution.THE_400_P,  # 640x400, keeps stereo light
++}
++# Used for a sensor not listed above (the original OAK-D Lite settings).
++DEFAULT_COLOR_RESOLUTION = depthai.ColorCameraProperties.SensorResolution.THE_13_MP
++DEFAULT_MONO_RESOLUTION = depthai.MonoCameraProperties.SensorResolution.THE_480_P
++
+ 
+ class OakD(object):
+     """
+@@ -78,13 +99,28 @@ class OakD(object):
+ 
+             device_info = self.get_depthai_device_info(device_id)
+ 
+-            if self.enable_depth:
+-                self.setup_depth_camera(WIDTH, HEIGHT)
+-
+-            if self.enable_rgb:
+-                self.setup_rgb_camera(WIDTH, HEIGHT)
+-
+-            self.oak_d_device = depthai.Device(self.pipeline, device_info)
++            # Open the device first and read which sensors it has, so the
++            # pipeline asks for resolutions this camera supports.
++            self.oak_d_device = depthai.Device(device_info)
++            try:
++                self.camera_features = {
++                    f.socket: f for f in self.oak_d_device.getConnectedCameraFeatures()
++                }
++                print("OAK camera sensors: " + ", ".join(
++                    f"{socket.name}={f.sensorName} ({f.width}x{f.height})"
++                    for socket, f in sorted(self.camera_features.items(), key=lambda kv: kv[0].name)
++                ))
++
++                if self.enable_depth:
++                    self.setup_depth_camera(WIDTH, HEIGHT)
++
++                if self.enable_rgb:
++                    self.setup_rgb_camera(WIDTH, HEIGHT)
++
++                self.oak_d_device.startPipeline(self.pipeline)
++            except Exception:
++                self.oak_d_device.close()
++                raise
+ 
+         # initialize frame state
+         self.color_image = None
+@@ -142,15 +178,45 @@ class OakD(object):
+ 
+         stereo.depth.link(xout_depth.input)
+ 
++    def sensor_name(self, socket):
++        features = self.camera_features.get(socket)
++        return features.sensorName if features is not None else None
++
++    def get_isp_scale(self, sensor_w, sensor_h):
++        """
++        The configured ISP scale, unless it would give a frame smaller than
++        IMAGE_W x IMAGE_H: then the strongest 1/n downscale that is still at
++        least that size. The default 1/6 suits the OAK-D Lite's 4208x3120
++        sensor, but makes 213x133 from the OAK-D Pro W's 1280x800 one.
++        """
++        num, den = self.rgb_isp_scale_num, self.rgb_isp_scale_den
++        if sensor_w * num // den >= self.width and sensor_h * num // den >= self.height:
++            return num, den
++        new_den = max(
++            (d for d in range(1, 17)
++             if sensor_w // d >= self.width and sensor_h // d >= self.height),
++            default=1,
++        )
++        print(
++            f"OAK ISP scale {num}/{den} would give {sensor_w * num // den}x{sensor_h * num // den}, "
++            f"smaller than {self.width}x{self.height}; using 1/{new_den} "
++            f"({sensor_w // new_den}x{sensor_h // new_den}) instead."
++        )
++        return 1, new_den
++
+     def setup_rgb_camera(self, width, height):
+         cam_rgb = self.pipeline.create(depthai.node.ColorCamera)
++        cam_rgb.setBoardSocket(depthai.CameraBoardSocket.CAM_A)
+ 
+         # 'video' is always center-cropped to 16:9 (max 4K) before scaling,
+         # regardless of setResolution(), which clips the sensor's full FOV.
+         # 'isp' preserves the full sensor FOV, so downscale from there
+         # instead; setIspScale() can't land on an exact pixel size, so
+         # _poll() resizes the result down to the exact requested dimensions.
+-        res = depthai.ColorCameraProperties.SensorResolution.THE_13_MP
++        sensor = self.sensor_name(depthai.CameraBoardSocket.CAM_A)
++        res = COLOR_RESOLUTIONS.get(sensor, DEFAULT_COLOR_RESOLUTION)
++        if sensor not in COLOR_RESOLUTIONS:
++            print(f"Unknown OAK color sensor {sensor}; trying {res.name}")
+         cam_rgb.setResolution(res)
+ 
+         xout_rgb = self.pipeline.create(depthai.node.XLinkOut)
+@@ -165,22 +231,28 @@ class OakD(object):
+             cam_rgb.setVideoSize(self.width, self.height)
+             cam_rgb.video.link(xout_rgb.input)
+         else:
+-            cam_rgb.setIspScale(self.rgb_isp_scale_num, self.rgb_isp_scale_den)
++            features = self.camera_features.get(depthai.CameraBoardSocket.CAM_A)
++            if features is not None and sensor in COLOR_RESOLUTIONS:
++                num, den = self.get_isp_scale(features.width, features.height)
++            else:
++                num, den = self.rgb_isp_scale_num, self.rgb_isp_scale_den
++            cam_rgb.setIspScale(num, den)
+             cam_rgb.isp.link(xout_rgb.input)
+ 
+     def get_mono_camera(self, pipeline: Pipeline, is_left: bool):
+         # Configure mono camera
+         mono = pipeline.createMonoCamera()
+ 
+-        # Set camera resolution
+-        mono.setResolution(depthai.MonoCameraProperties.SensorResolution.THE_480_P)
++        # Left camera is CAM_B, right is CAM_C
++        socket = depthai.CameraBoardSocket.CAM_B if is_left else depthai.CameraBoardSocket.CAM_C
++        mono.setBoardSocket(socket)
+ 
+-        if is_left:
+-            # Get left camera
+-            mono.setBoardSocket(depthai.CameraBoardSocket.LEFT)
+-        else:
+-            # Get right camera
+-            mono.setBoardSocket(depthai.CameraBoardSocket.RIGHT)
++        # Set camera resolution for this camera's mono sensor
++        sensor = self.sensor_name(socket)
++        res = MONO_RESOLUTIONS.get(sensor, DEFAULT_MONO_RESOLUTION)
++        if sensor not in MONO_RESOLUTIONS:
++            print(f"Unknown OAK mono sensor {sensor}; trying {res.name}")
++        mono.setResolution(res)
+ 
+         return mono
+ 
+diff --git a/donkeycar/parts/tub_v2.py b/donkeycar/parts/tub_v2.py
+index d33b353e..2384f46b 100644
+--- a/donkeycar/parts/tub_v2.py
++++ b/donkeycar/parts/tub_v2.py
+@@ -70,7 +70,7 @@ class Tub(object):
+                 elif input_type == 'gray16_array':
+                     # save np.uint16 as a 16bit png
+                     image = Image.fromarray(np.uint16(value))
+-                    name = Tub._image_file_name(self.manifest.current_index, key, ext='.png')
++                    name = Tub._image_file_name(self.manifest.current_index, key, extension='.png')
+                     image_path = os.path.join(self.images_base_path, name)
+                     image.save(image_path)
+                     contents[key]=name
+diff --git a/donkeycar/templates/complete.py b/donkeycar/templates/complete.py
+index b9b17cfa..a6dddd6f 100644
+--- a/donkeycar/templates/complete.py
++++ b/donkeycar/templates/complete.py
+@@ -874,6 +874,8 @@ def add_camera(V, cfg, camera_type):
+     elif cfg.CAMERA_TYPE == "OAKD":
+         from donkeycar.parts.oak_d import OakD
+         cam = OakD(
++            width=cfg.IMAGE_W,
++            height=cfg.IMAGE_H,
+             rgb_output_mode=cfg.OAKD_RGB_OUTPUT_MODE,
+             rgb_isp_scale_num=cfg.OAKD_RGB_ISP_SCALE_NUM,
+             rgb_isp_scale_den=cfg.OAKD_RGB_ISP_SCALE_DEN,
