@@ -4,7 +4,7 @@ Documenting Code and Design of Team 9 for Building Autonomous Vehicle for ECE/MA
 ## Car software
 
 Donkeycar 5.4 car folders for a Raspberry Pi 5 car with a VESC motor controller,
-OAK-D Lite camera and Logitech F710 gamepad.
+OAK-D Pro W camera (OAK-D Lite also works) and Logitech F710 gamepad.
 
 | Folder | What it is | Run |
 |---|---|---|
@@ -16,7 +16,16 @@ Notes:
 - `my_joystick.py` maps the F710 in DirectInput (D) mode (`CONTROLLER_TYPE = 'custom'`).
 - `mycar/vesc_calibrate.py` sets servo position and duty cycle interactively (wheels off the ground).
 - The VESC must be configured FOC **sensorless**; the motor has no hall sensor cable.
-- The OAK-D Lite needs `depthai` 2.33 (2.21 returns blank frames) and the Pi 5's
+- The OAK-D needs `depthai` 2.33 (2.21 returns blank frames on the Lite) and the Pi 5's
   `usb_max_current_enable=1`.
+- Camera: the patched OAK-D part (see `donkeycar-patches/`) reads which sensors the camera
+  has and picks resolutions they support, so the OAK-D Pro W and the OAK-D Lite both work.
+  `mycar/` is set to 160x100 for the Pro W's 16:10 sensor; `mycar_cv/` and `mycar_claude/`
+  keep their 4:3 sizes so their pixel-row tuning still applies (the Pro W image is
+  stretched a little vertically to fit).
+- Models and line-follower tuning made with the OAK-D Lite don't carry over to the
+  Pro W (much wider view, different colors): record new data and retrain.
+- The OAK-D Pro W draws more current than the Lite: use the 27 W Pi 5 supply and a blue
+  USB 3 port.
 - `data/`, `models/` and `logs/` are not tracked.
 - `donkeycar-patches/` has fixes the car needs on top of donkeycar 5.4.0; see its README.

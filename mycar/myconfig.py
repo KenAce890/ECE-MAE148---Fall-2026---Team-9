@@ -36,7 +36,9 @@ CAMERA_TYPE = "OAKD"
 # 
 # # The resolution of the input image. Higher resolution needs more processing power.
 IMAGE_W = 160
-IMAGE_H = 120
+IMAGE_H = 100   # OAK-D Pro W: 16:10 sensor, 1280x800 / 8 = 160x100 with no stretching
+                # (for the OAK-D Lite, which is 4:3, use 120 and ISP_SCALE_DEN 6)
+OAKD_RGB_ISP_SCALE_DEN = 8
 # 
 # # The depth of the image. 3 for RGB, 1 for Greyscale.
 # IMAGE_DEPTH = 3
